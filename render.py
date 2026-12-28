@@ -21,10 +21,10 @@ HEART_SIZE = (0.85, 1.25)          # random size range; seeded by the sub count 
 HEART_GAP = 75                     # gap between number end and heart (bar-PNG px)
 HEART_TURB = 0.05                  # fine wobble on the heart itself (fraction of its height); same random seed as the wave
 HEART_DY = 0                       # extra vertical nudge (+ = down)
-HEART_OPACITY = 1.18               # increase the isolated heart's alpha/clarity
-HEART_RGB_GAIN = 1.20              # strengthen the heart's red pixels
-HEART_GLOW_BLUR = 18               # soft glow radius in bar-PNG pixels
-HEART_GLOW_OPACITY = 0.38           # strength of the crimson glow behind the heart
+HEART_OPACITY = 1.38               # increase the isolated heart's alpha/clarity
+HEART_RGB_GAIN = 1.75              # strengthen the heart's red pixels
+HEART_GLOW_RADII = [(4, 0.72), (12, 0.88), (28, 0.70), (55, 0.42), (75, 0.20)]  # tight to soft scarlet heart glow
+HEART_GLOW_OPACITY = 1.00          # strength of the scarlet glow behind the heart
 _NUM_END = 0                       # x where the number ends (set by _number_layer)
 
 # ---- look (tune these) ----
@@ -279,22 +279,26 @@ def _heart_layer(count):
     pm = np.dstack([map_coordinates(pm[..., i], [Y - ndy, X - ndx], order=1, mode="constant", cval=0) for i in range(4)])
     al = pm[..., 3:4]
     rgb = np.where(al > 1e-4, pm[..., :3] / np.maximum(al, 1e-4), 0)
-    pink = (rgb[..., 0] > rgb[..., 1] * 1.25) & (rgb[..., 0] > rgb[..., 2] * 1.10)
+    pink = (rgb[..., 0] > rgb[..., 1] * 1.05) & (rgb[..., 0] > rgb[..., 2] * 1.05)
     crimson = rgb.copy()
-    crimson[..., 0] = np.clip(crimson[..., 0] * 1.05, 0, 1)
-    crimson[..., 1] *= 0.18
-    crimson[..., 2] *= 0.32
+    red = np.clip(crimson[..., 0] * 1.18, 0, 1)
+    crimson[..., 0] = red
+    crimson[..., 1] = red * 0.035
+    crimson[..., 2] = red * 0.075
     rgb = np.where(pink[..., None], crimson, rgb)
+    rgb = np.clip(rgb * HEART_RGB_GAIN, 0, 1)
     al = np.clip(al * HEART_OPACITY, 0, 1)
     tile = Image.fromarray((np.dstack([np.clip(rgb, 0, 1), np.clip(al, 0, 1)]) * 255).astype(np.uint8), "RGBA")
     layer = Image.new("RGBA", size, (0, 0, 0, 0))
     px = round(cx - tile.width / 2.0)
     py = round(cy + dy - tile.height / 2.0)
-    glow_alpha = tile.getchannel("A").filter(ImageFilter.GaussianBlur(HEART_GLOW_BLUR))
-    glow_alpha = glow_alpha.point(lambda v: round(v * HEART_GLOW_OPACITY))
-    glow = Image.new("RGBA", tile.size, (255, 18, 48, 0))
-    glow.putalpha(glow_alpha)
-    layer.alpha_composite(glow, (px, py))
+    source_alpha = tile.getchannel("A")
+    for radius, strength in HEART_GLOW_RADII:
+        glow_alpha = source_alpha.filter(ImageFilter.GaussianBlur(radius))
+        glow_alpha = glow_alpha.point(lambda v, s=strength: round(v * HEART_GLOW_OPACITY * s))
+        glow = Image.new("RGBA", tile.size, (255, 18, 48, 0))
+        glow.putalpha(glow_alpha)
+        layer.alpha_composite(glow, (px, py))
     layer.alpha_composite(tile, (px, py))
     return layer
 
@@ -388,9 +392,10 @@ def render_banner(count, goal=None, out_path="banner.jpg"):
     a = L[..., 3:4]
     P = L[..., :3] * a
     lumP = P @ np.array([0.299, 0.587, 0.114], np.float32)
-    P = P * (1 - DESAT) + lumP[..., None] * DESAT
-    P = P * (1 - TINT) + (P * 0.55 + bgblur * a * 0.45) * TINT
-    P *= GAIN
+    # The heart-only layer is not the progress bar, so it does not use the
+    # shared bar desaturation/tint pass. Keep it vivid red and add an
+    # independent crimson glow in banner space.
+    P = np.clip(P * 1.05, 0, 1)
     # soft drop shadow under the bar
     s = BAR_SHADOW
     sh = Image.fromarray((a[..., 0] * 255).astype(np.uint8), "L").filter(ImageFilter.GaussianBlur(s["radius"]))
@@ -398,12 +403,13 @@ def render_banner(count, goal=None, out_path="banner.jpg"):
     sh = np.roll(sh, (s["dy"], s["dx"]), axis=(0, 1)) * s["opacity"]
     out = bgf * (1 - a * OPACITY) + P * OPACITY
 
-    # Deep Glow for the bar
-    lum_s = lumP[..., None] / np.maximum(a, 0.08)
-    gate = np.clip((lum_s - DG_THRESHOLD / 255.0) / 0.35, 0, 1) ** 1.5
-    src = Image.fromarray((np.clip(P * gate, 0, 1) * 255).astype(np.uint8), "RGB")
-    glow = sum(k * np.asarray(src.filter(ImageFilter.GaussianBlur(r)), dtype=np.float32) / 255.0 for r, k in DG_RADII)
-    glow = glow * ((1 - DG_TINT) + DG_TINT * (bgblur * 1.4 + 0.1)) * np.array(DG_WARM, np.float32)
+    # Deep crimson screen glow around the heart; broad enough to read as a halo,
+    # while the source pixels remain crisp and saturated.
+    alpha_img = Image.fromarray((np.clip(a[..., 0], 0, 1) * 255).astype(np.uint8), "L")
+    glow = np.zeros_like(out)
+    for radius, strength in HEART_GLOW_RADII:
+        blurred = np.asarray(alpha_img.filter(ImageFilter.GaussianBlur(radius)), dtype=np.float32)[..., None] / 255.0
+        glow += blurred * strength * np.array([1.0, 0.035, 0.075], np.float32)
     out = 1 - (1 - np.clip(out, 0, 1)) * (1 - np.clip(glow, 0, 1))
     # drop shadow goes on AFTER the glow so the glow can't wash it out; not under the (glassy) track itself
     out = _over(out, np.array(s["color"], np.float32) / 255.0, sh * (1 - np.clip(a * 3, 0, 1)))
